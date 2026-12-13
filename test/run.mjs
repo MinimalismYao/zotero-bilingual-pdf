@@ -15,6 +15,7 @@ const mock = {
     let k = 0;
     const zh = (len) => { let t = ""; while (t.length < len) t += ZH; const o = (t + t).slice(k % 40, k % 40 + len); k += len; return o; };
     // 保留 <b>/<i> 標記，只把標記中間的文字換成中文（像真的模型一樣）
+    if (process.env.IDENT) return segs;
     if (process.env.PUNCT) return segs.map((s) => /^<b>/.test(s) ? "<b>功能錯誤。</b>排程器的第一層級正確性期望為功能正確性，測試。" : s);
     return segs.map((s) => s.split(/(<\/?[bi]>)/).map((p) => /^<\/?[bi]>$/.test(p) ? p : (p.trim() ? (p.trim().length <= 2 ? p : zh(Math.max(2, Math.round(p.length * (+process.env.RATIO || 0.4))))) : p)).join(""));
   },

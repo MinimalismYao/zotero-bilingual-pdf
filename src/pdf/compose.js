@@ -22,6 +22,13 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
   const isCFF = fontBytes[0] === 0x4f && fontBytes[1] === 0x54 && fontBytes[2] === 0x54 && fontBytes[3] === 0x4f; // "OTTO"
   const font = await doc.embedFont(fontBytes, { subset: !(opts.fullFont || isCFF) });
   const charset = new Set(font.getCharacterSet());
+  // 不做字型排版（shaping），每個字直接照字碼表取字形。
+  // macOS 的 STHeiti、PingFang 等字型用 Apple 自己的排版表，fontkit 會誤套「直排字形」，
+  // 讓全形括號（）變成 ︵︶、破折號 —— 變成 ｜｜。中文本來就不需要連字或字距調整。
+  const fk = font.embedder && font.embedder.font;
+  if (fk && typeof fk.glyphForCodePoint === "function") {
+    fk.layout = (text) => ({ glyphs: Array.from(String(text), (ch) => fk.glyphForCodePoint(ch.codePointAt(0))) });
+  }
   // 中文字型裡沒有的符號（† ‡ § ∗ 希臘字母…）改用 PDF 內建字型畫
   const helv = await doc.embedFont(StandardFonts.Helvetica);
   const helvOK = new Map();
@@ -41,7 +48,12 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
       let out = "";
       for (const ch0 of str) {
         const ch = SUBST[ch0] !== undefined ? SUBST[ch0] : ch0;
-        for (const c of ch) out += fonts.pick(c) ? c : "?";
+        for (const c of ch) {
+          if (fonts.pick(c)) { out += c; continue; }
+          // 數學斜體字母（𝑥 𝑖 𝑗…）、全形符號等：先換成一般寫法（x i j）再畫，換不了才用 ?
+          const k = c.normalize("NFKC");
+          out += k !== c && [...k].every((x) => fonts.pick(x)) ? k : "?";
+        }
       }
       return out;
     },

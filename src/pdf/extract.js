@@ -221,23 +221,66 @@ function findGuttersBanded(items) {
   let minX = Infinity, maxX = -Infinity;
   for (const it of items) { minX = Math.min(minX, it.x0); maxX = Math.max(maxX, it.x1); }
   const wide = 0.25 * (maxX - minX);
-  return found.filter((x) => {
-    let left = 0, right = 0;
-    for (const it of items) {
-      if (it.x1 - it.x0 < wide) continue;
-      if (it.x1 <= x && it.x1 > x - 25) left++;
-      else if (it.x0 >= x && it.x0 < x + 25) right++;
+  // 有些 PDF 每個字都是獨立片段，所以先把同一列、間距小的片段接成「一段文字」再量寬度
+  const rows = new Map();
+  for (const it of items) {
+    const k = Math.round(it.base * 2) / 2;
+    if (!rows.has(k)) rows.set(k, []);
+    rows.get(k).push(it);
+  }
+  for (const r of rows.values()) r.sort((p, q) => p.x0 - q.x0);
+  // 分段找到的欄縫只在「兩側真的有寬行文字」的高度範圍內有效（上方的大表格不能被切成兩欄）
+  const range = new Map();
+  const res = found.filter((x) => {
+    let left = 0, right = 0, sz = 0;
+    const hits = [];
+    for (const r of rows.values()) {
+      let a = null, b = null;
+      const flush = () => {
+        if (a !== null && b - a >= wide) {
+          let hit = true;
+          if (b <= x && b > x - 25) left++;
+          else if (a >= x && a < x + 25) right++;
+          else hit = false;
+          if (hit) { hits.push(r[0].base); sz = Math.max(sz, r[0].size); }
+        }
+      };
+      let prevX1 = -Infinity;
+      for (const it of r) {
+        const gap = it.x0 - prevX1;
+        if (a === null || gap > 1.2 * it.size || (prevX1 <= x && it.x0 >= x)) { flush(); a = it.x0; }
+        b = Math.max(b ?? it.x1, it.x1); prevX1 = Math.max(prevX1, it.x1);
+      }
+      flush();
     }
-    return left >= 4 && right >= 4;
+    if (left < 4 || right < 4) return false;
+    // 把命中的高度分成連續的幾群；零星一兩行（例如表格標題剛好很寬）不算
+    hits.sort((p, q) => p - q);
+    const spans = [];
+    let cur = null;
+    for (const b of hits) {
+      if (cur && b - cur.hi <= 4 * sz) { cur.hi = b; cur.n++; }
+      else { cur = { lo: b, hi: b, n: 1 }; spans.push(cur); }
+    }
+    range.set(x, spans.filter((sp) => sp.n >= 3).map((sp) => [sp.lo - 1.5 * sz, sp.hi + 1.5 * sz]));
+    return true;
   });
+  res.range = range;
+  return res;
 }
+
+// 欄縫在這個高度有沒有效（整頁找到的欄縫到處都有效；分段找到的只在它的範圍內）
+const gutterAt = (gutters, g, base) => {
+  const r = gutters.range && gutters.range.get(g);
+  return !r || base === undefined || r.some(([lo, hi]) => base >= lo && base <= hi);
+};
 
 // ---------- 片段 → 行 ----------
 function buildLines(items) {
   const gutters = findGuttersBanded(items.filter((x) => x.str.trim() !== ""));
-  const crossesGutter = (a, b, sz) => {
+  const crossesGutter = (a, b, sz, base) => {
     const gl = Math.min(a, b), gr = Math.max(a, b);
-    return gr - gl > 0.45 * sz && gutters.some((g) => g > gl - 1 && g < gr + 1);
+    return gr - gl > 0.45 * sz && gutters.some((g) => g > gl - 1 && g < gr + 1 && gutterAt(gutters, g, base));
   };
   const bucket = (v) => Math.round(v * 2) / 2;
   const sorted = items.slice().sort((p, q) => (bucket(q.base) - bucket(p.base)) || (p.x0 - q.x0));
@@ -257,8 +300,8 @@ function buildLines(items) {
       const gap = it.x0 - ln.x1;
       const gapBack = ln.x0 - it.x1;
       if (gap > 1.1 * sz || gapBack > 1.1 * sz) continue;
-      if (gap > 0 && crossesGutter(ln.x1, it.x0, sz)) continue;
-      if (gapBack > 0 && crossesGutter(it.x1, ln.x0, sz)) continue;
+      if (gap > 0 && crossesGutter(ln.x1, it.x0, sz, it.base)) continue;
+      if (gapBack > 0 && crossesGutter(it.x1, ln.x0, sz, it.base)) continue;
       const score = dy + Math.max(0, gap, gapBack) * 0.1;
       if (score < bestScore) { best = ln; bestScore = score; }
     }
@@ -368,9 +411,12 @@ function assignColumns(lines, gutters) {
     let c = 0;
     ln.col = null;
     for (const g of gutters) {
+      if (!gutterAt(gutters, g, ln.base)) continue;
       if (ln.x0 < g - 2 && ln.x1 > g + 2) { ln.col = -1; break; } // 橫跨欄縫的整行
       if (cx > g) c++;
     }
+    // 這個高度沒有任何欄縫（例如分欄內文上方的整頁寬表格）→ 當成橫跨整頁的單欄區
+    if (ln.col === null && gutters.length && !gutters.some((g) => gutterAt(gutters, g, ln.base))) ln.col = -1;
     if (ln.col === null) ln.col = c;
   }
 }
@@ -513,7 +559,11 @@ const REAL_CAPTION_RE = /^(figure|fig\.|table|listing|algorithm|tab\.)\s*[\dA-Z]
 function isHeadingLine(ln) {
   const t = ln.text.trim();
   const words = t.split(/\s+/).length;
-  return words <= 12 && !/[.,;]$/.test(t) && HEADING_RE.test(t);
+  if (words > 12 || /[.,;]$/.test(t) || !HEADING_RE.test(t)) return false;
+  // 內文換行剛好以數字開頭（「9 provides a comparative analysis of ReEvo [92], …, and」）不是標題：
+  // 編號後面接小寫字、含文獻引用、或以 and/of/the 這類虛詞結尾
+  if (/^(\d+(\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+[a-z]/.test(t) || /\[\d/.test(t) || /\s(and|or|of|the|to|in|a|an|for|with|by|on|as|at)$/i.test(t)) return false;
+  return true;
 }
 
 // ---------- 行 → 段落區塊 ----------
@@ -539,6 +589,23 @@ function buildBlocks(items, rules = []) {
       if (l.base >= prev.base) continue;
       if (prev.base - l.base > 1.6 * c.size) break;
       if (!l.grid || Math.abs(l.size - c.size) > 0.6 || Math.abs(l.x0 - c.x0) > 2 * c.size || CAPTION_RE.test(l.text.trim())) continue;
+      l.grid = false; prev = l;
+    }
+  }
+  // 段落開頭幾行剛好和旁邊的窄欄（例如 Keywords）同高，被誤判成表格：
+  // 從段落第一行往上，把左右邊界一致、行距正常的整行文字接回段落
+  joined.sort((p, q) => (q.top - p.top) || (p.x0 - q.x0));
+  for (let i = 0; i < joined.length; i++) {
+    const c = joined[i];
+    if (c.grid || c.code || c.x1 - c.x0 < 20 * c.size) continue;
+    let prev = c;
+    for (let j = i - 1; j >= 0; j--) {
+      const l = joined[j];
+      if (l.x1 <= c.x0 || l.x0 >= c.x1 || l.base <= prev.base) continue;
+      const lead = l.base - prev.base;
+      if (lead > 1.6 * c.size || !l.grid) break;
+      if (lead < 0.8 * c.size || Math.abs(l.size - c.size) > 0.3 * c.size || Math.abs(l.x0 - c.x0) > 0.5 * c.size || Math.abs(l.x1 - c.x1) > 2 * c.size) break;
+      if (l.text.trim().split(/\s+/).length < 6) break;
       l.grid = false; prev = l;
     }
   }
@@ -590,7 +657,9 @@ function buildBlocks(items, rules = []) {
         if (ln.allItalic !== bl.lines.every((l) => l.allItalic)) continue;
         if (ln.allBold && !lastLn.allBold) continue;
         // 置中的短行（作者、單位）：中心點要對齊才算同一段
-        if ((floating(ln) || floating(lastLn)) && Math.abs((ln.x0 + ln.x1) / 2 - (lastLn.x0 + lastLn.x1) / 2) > 3) continue;
+        // 但左邊切齊上一行的（條列項目、摘要的最後一行剛好比較短）是同一段的結尾，不是置中行
+        // 右邊切齊的（段落首行縮排、下一行頂到左邊）也是同一段
+        if ((floating(ln) || floating(lastLn)) && Math.abs(ln.x0 - lastLn.x0) > 1 && Math.abs(ln.x1 - lastLn.x1) > 1 && Math.abs((ln.x0 + ln.x1) / 2 - (lastLn.x0 + lastLn.x1) / 2) > 3) continue;
       }
       if (vgap < bestGap) { bestGap = vgap; best = bl; }
     }
