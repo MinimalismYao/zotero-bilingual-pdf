@@ -15,7 +15,7 @@ const prefs = { provider: "chatgpt", "openai.codexPath": "/fake/codex", "claude.
 const items = new Map(); let nextId = 1;
 const mkAtt = (o) => { const a = { id: nextId++, key: "K" + nextId, libraryID: 1, ...o,
   isAttachment: () => true, isPDFAttachment: () => true, isRegularItem: () => false,
-  getField: (f) => (f === "title" ? a.title : ""), getDisplayTitle: () => a.title, getFilePathAsync: async () => a.file };
+  getField: (f) => (f === "title" ? a.title : ""), getDisplayTitle: () => a.title, getFilePathAsync: async () => a.file, notes: [], getAnnotations: () => a.notes };
   items.set(a.id, a); if (o.parentItemID) items.get(o.parentItemID).children.push(a.id); return a; };
 const paper = () => { const p = { id: nextId++, children: [], getAttachments: () => p.children }; items.set(p.id, p);
   return mkAtt({ parentItemID: p.id, title: "Full Text PDF", file: path.resolve(HERE, process.env.PDF || "sample.pdf"), attachmentFilename: "paper.pdf" }); };
@@ -81,7 +81,10 @@ const attach = (k, o) => ctx.ZoteroBilingualPDF.attachCached([k], o).then((r) =>
 reset(); const fresh = paper(); let r1 = await attach(fresh.key); assert.equal(r1.status, "error"); assert.match(r1.message, /沒有譯文/); assert.equal(nCalls(), 0); assert.equal(titles.length, 0); pass("attachCached 遇到沒翻過的論文：停下，0 次呼叫、不產生附件");
 await run(fresh); const own = items.get(fresh.parentItemID).children.find((i) => i !== fresh.id); items.delete(own); items.get(fresh.parentItemID).children.splice(1);
 reset(); r1 = await attach(fresh.key); assert.equal(r1.status, "created"); assert.equal(nCalls(), 0); assert.equal(opened.length, 0); assert.equal(items.get(Math.max(...items.keys())).parentItemID, fresh.parentItemID);
-r1 = await attach(fresh.key); assert.equal(r1.status, "exists"); assert.equal(titles.length, 1); assert.equal((await attach("NOPE")).status, "error"); pass("attachCached：用已存譯文掛到原文獻底下，0 次呼叫；重複執行不會多一份");
+r1 = await attach(fresh.key); assert.equal(r1.status, "exists"); assert.equal(titles.length, 1); assert.equal((await attach("NOPE")).status, "error");
+const made = items.get(Math.max(...items.keys())); fs.writeFileSync(made.file, "舊"); r1 = await attach(fresh.key, { redo: true }); assert.equal(r1.status, "updated"); assert.equal(r1.key, made.key); assert.equal(titles.length, 1); assert.ok(fs.statSync(made.file).size > 1000);
+made.notes = [1]; fs.writeFileSync(made.file, "有註解"); r1 = await attach(fresh.key, { redo: true }); assert.equal(r1.status, "created"); assert.equal(fs.readFileSync(made.file, "utf8"), "有註解"); assert.equal(nCalls(), 0); pass("attachCached 重做：更新同一份；有註解的不覆寫，另存一份");
+pass("attachCached：用已存譯文掛到原文獻底下，0 次呼叫；重複執行不會多一份");
 
 reset({ codex: 2 }); const b = paper(); await run(b); assert.deepEqual(fails, []); assert.equal(sent.codex.length, 2); assert.ok(sent.claude.length > 0);
 noRepeat([...segs("codex"), ...segs("claude")]); assert.match(titles[0], /Codex.*＋Claude/); pass(`Codex 中途額度用完：Claude 接手 ${segs("claude").length} 段，沒有重送`);

@@ -9,6 +9,8 @@ import { hideTextInPage } from "./contentStream.js";
 const CJK = /[⺀-鿿豈-﫿＀-￯　-〿]/;
 // TeX 數學字型裡 pdf.js 對不到 Unicode 的符號，會以原始字碼（控制字元）出現
 export const CTRL_MATH = { "\u0000": "\u2212", "\u0001": "\u00b7", "\u0002": "[", "\u0003": "]", "\u000f": "\u03b5", "\u0016": "", "\u001c": "‹‹", "\u001d": "››" };
+// 疊在前一個字上面的重音（x̃、p̂ 沒有現成的單一字元）：借用獨立的重音符號畫上去
+const MARKS = { "\u0300": "`", "\u0301": "´", "\u0302": "ˆ", "\u0303": "˜", "\u0304": "¯", "\u0307": "˙", "\u0308": "¨", "\u030c": "ˇ" };
 const NO_LINE_START = /^[，。、；：！？）」』】》,.;:!?)\]}%]/;
 
 /**
@@ -31,6 +33,7 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
   if (fk && typeof fk.glyphForCodePoint === "function") {
     fk.layout = (text) => ({ glyphs: Array.from(String(text), (ch) => fk.glyphForCodePoint(ch.codePointAt(0))) });
   }
+  padSubsetGlyphs(font.embedder && font.embedder.subset);
   // 中文字型裡沒有的符號（† ‡ § ∗ 希臘字母…）改用 PDF 內建字型畫
   const helv = await doc.embedFont(StandardFonts.Helvetica);
   const helvOK = new Map();
@@ -40,7 +43,9 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
     return ok;
   };
   const SUBST = {
-    ...CTRL_MATH, "\u2217": "*", "\u2212": "-", "\u2010": "-", "\u2011": "-", "\ufb01": "fi", "\ufb02": "fl", "\ufb00": "ff", "\ufb03": "ffi", "\u00a0": " ", "\u2009": " ", "\u200b": "" };
+    ...CTRL_MATH, "\u27e8": "\u2039", "\u27e9": "\u203a", "\u223c": "~", "\u20d7": "", "\u0131": "i", "\u22c5": "\u00b7", "\u2219": "\u00b7", "\u22c6": "*", "\u22a4": "T",
+    "\u225c": "=", "\u2254": ":=", "\ufe01": "", "\u0005": "", "\uf020": " ", "\uf0a0": " ", "\uf02b": "+", "\uf02d": "-", "\uf03d": "=", "\uf03e": ">",
+    "\u2217": "*", "\u2212": "-", "\u2010": "-", "\u2011": "-", "\ufb01": "fi", "\ufb02": "fl", "\ufb00": "ff", "\ufb03": "ffi", "\u00a0": " ", "\u2009": " ", "\u200b": "" };
   const fonts = {
     pick(ch) {
       if (ch === " " || charset.has(ch.codePointAt(0))) return font;
@@ -52,7 +57,10 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
       for (const ch0 of str) {
         const ch = SUBST[ch0] !== undefined ? SUBST[ch0] : ch0;
         for (const c of ch) {
+          if (MARKS[c]) { if (fonts.pick(MARKS[c])) out += c; continue; }
           if (fonts.pick(c)) { out += c; continue; }
+          const parts = [...c.normalize("NFD")]; // 字型沒有的 ṽ → v＋重音
+          if (parts.length > 1 && fonts.pick(parts[0])) { out += parts[0] + parts.slice(1).filter((m) => MARKS[m] && fonts.pick(MARKS[m])).join(""); continue; }
           // 數學斜體字母（𝑥 𝑖 𝑗…）、全形符號等：先換成一般寫法（x i j）再畫，換不了才用 ?
           const k = c.normalize("NFKC");
           out += k !== c && [...k].every((x) => fonts.pick(x)) ? k : "?";
@@ -63,6 +71,7 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
   };
   const widthCache = new Map();
   const charW = (ch) => {
+    if (MARKS[ch]) return 0;
     let w = widthCache.get(ch);
     if (w === undefined) {
       const f = fonts.pick(ch) || font;
@@ -151,6 +160,23 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
   return bytes;
 }
 
+// fontkit 的錯誤：子集很小（字形資料 < 64 KB）時，字形位置以「÷2」的短格式儲存，
+// 但奇數長度的字形沒有補齊，位置會算錯而大量缺字 → 每個字形都補到偶數長度
+export function padSubsetGlyphs(subset) {
+  if (!subset || typeof subset._addGlyph !== "function") return;
+  const add = subset._addGlyph;
+  subset._addGlyph = function (gid) {
+    const index = add.call(this, gid);
+    const data = this.glyf[index];
+    if (data.length % 2) {
+      // 要沿用 fontkit 自己的 Buffer 型別；多出來的那個位元組不會被讀到
+      this.glyf[index] = data.constructor.concat([data, data.slice(0, 1)]);
+      this.offset += 1;
+    }
+    return index;
+  };
+}
+
 // ---------- 譯文中的 <b>/<i> 標記 → 帶樣式的片段 ----------
 export function parseRuns(text, baseB, baseI) {
   const runs = [];
@@ -177,7 +203,7 @@ export function parseRuns(text, baseB, baseI) {
 // 斷行單位：中日韓文字逐字可斷，英文單字不拆開；每個單位帶著粗體/斜體
 function tokenizeRuns(runs) {
   const units = [];
-  const re = /[A-Za-z0-9À-ɏͰ-Ͽ_\-./%+=×·()[\]{}<>@#&*'"~^]+|\s+|./gsu;
+  const re = /[A-Za-z0-9À-ɏ\u0300-\u036fͰ-Ͽ_\-./%+=×·()[\]{}<>@#&*'"~^]+|\s+|./gsu;
   for (const r of runs) {
     let m;
     re.lastIndex = 0;
@@ -271,6 +297,15 @@ function drawBlock(page, b, text, fonts, charW, color) {
     };
     for (const u of ln.units) {
       for (const ch of u.u) {
+        if (MARKS[ch]) {
+          const prev = seg.slice(-1);
+          flush();
+          if (!prev) continue;
+          const sz = u.s ? size * 0.7 : size, mark = MARKS[ch];
+          const dy = (u.s === "sup" ? size * 0.35 : u.s === "sub" ? -size * 0.15 : 0) + (/[\p{Lu}bdfhklt]/u.test(prev) ? 0.2 * sz : 0);
+          drawStyled(page, mark, x - ((charW(prev) + charW(mark)) / 2) * sz, y + dy, sz, fonts.pick(mark), color, u.b, false);
+          continue;
+        }
         const f = fonts.pick(ch);
         if (seg && (f !== segFont || u.b !== segB || u.i !== segI || u.s !== segS)) flush();
         if (!seg) { segFont = f; segB = u.b; segI = u.i; segS = u.s; }

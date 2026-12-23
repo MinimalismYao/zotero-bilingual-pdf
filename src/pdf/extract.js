@@ -137,6 +137,45 @@ function findRules(opList, OPS) {
   return rules;
 }
 
+// ---------- 重音與數學帽子 ----------
+// TeX 的 x̂、ã、Peña 是「字」和「符號」兩個獨立片段疊在一起 → 合成一個字，不然會變成「xˆ」「Pe ˜na」
+const ACCENTS = { "ˆ": "\u0302", "˜": "\u0303", "¯": "\u0304", "ˉ": "\u0304", "\u0016": "\u0304", "˙": "\u0307", "¨": "\u0308", "ˇ": "\u030c", "´": "\u0301", "`": "\u0300" };
+function composeAccents(items) {
+  const drop = new Set(), changed = new Map();
+  for (const ac of items) {
+    const mark = ACCENTS[ac.str.trim()];
+    if (!mark) continue;
+    const cx = (ac.x0 + ac.x1) / 2;
+    let host = null, best = 0.45 * ac.size;
+    for (const it of items) {
+      if (it === ac || !/^\p{L}/u.test(it.str) || changed.has(it) || Math.abs(it.base - ac.base) > 0.6 * it.size || it.size < 0.6 * ac.size || it.size > 1.6 * ac.size) continue;
+      // 一長串字只看第一個字（TeX 會在重音處把字串切開）
+      const first = [...it.str.trim()].length === 1 ? (it.x0 + it.x1) / 2 : it.x0 + 0.25 * it.size;
+      const d = Math.abs(cx - first);
+      if (d < best) { best = d; host = it; }
+    }
+    if (!host) continue;
+    const [ch, ...rest] = [...host.str];
+    changed.set(host, { ...host, str: ({ "ı": "i", "ȷ": "j" }[ch] || ch).concat(mark).normalize("NFC") + rest.join("") });
+    drop.add(ac);
+  }
+  return drop.size ? items.filter((it) => !drop.has(it)).map((it) => changed.get(it) || it) : items;
+}
+
+// ---------- 演算法框 ----------
+// 「Algorithm N」標題下方、到同寬的底線為止：每一步各自成段，不能像內文那樣接成一段
+function markAlgorithms(lines, rules) {
+  for (const cap of lines) {
+    if (!/^algorithm\s+\d+/i.test(cap.text.trim())) continue;
+    const wide = rules.filter((r) => r.x1 - r.x0 > 100 && r.x0 < cap.x0 + 2 * cap.size && r.x1 > cap.x1 - 2);
+    const under = wide.filter((r) => r.y < cap.base && cap.base - r.y < 1.5 * cap.size).sort((a, b) => b.y - a.y)[0];
+    if (!under) continue;
+    const end = wide.filter((r) => r.y < under.y - cap.size && Math.abs(r.x0 - under.x0) < 3 && Math.abs(r.x1 - under.x1) < 3).sort((a, b) => b.y - a.y)[0];
+    if (!end) continue;
+    for (const l of lines) if (l.base < under.y && l.base > end.y && l.x0 >= under.x0 - 2 && l.x1 <= under.x1 + 4) l.algo = under;
+  }
+}
+
 // ---------- 行內分數 ----------
 // 正文裡的小分數（分子、分母用上下標大小的字，中間一條短線）若照座標由左到右讀，
 // 上下兩列會交錯成亂碼 → 收成一個片段「(分子)/(分母)」。獨立成行的公式用正常大小的字，不受影響。
@@ -157,6 +196,11 @@ function collapseFractions(items, rules) {
       const cx = (it.x0 + it.x1) / 2;
       return !it.runs && it.size < 0.86 * sz && cx > r.x0 - 1 && cx < r.x1 + 1 && Math.abs(it.base - r.y) < 1.2 * sz;
     });
+    // 分數線上下有正常大小的字 → 獨立公式的大分數，不處理
+    if (out.some((it) => {
+      const cx = (it.x0 + it.x1) / 2;
+      return it.str.trim() && it.size >= 0.86 * sz && cx > r.x0 && cx < r.x1 && Math.abs(it.base - r.y) < 1.2 * sz;
+    })) continue;
     const side = (list) => {
       if (!list.some((it) => it.str.trim())) return null;
       const s = Math.max(...list.filter((it) => it.str.trim()).map((it) => it.size));
@@ -645,7 +689,7 @@ function isHeadingLine(ln) {
 // ---------- 行 → 段落區塊 ----------
 function buildBlocks(items, allRules = []) {
   const rules = allRules.filter((r) => r.x1 - r.x0 > 30);
-  const raw = buildLines(collapseFractions(items, allRules));
+  const raw = buildLines(collapseFractions(composeAccents(items), allRules));
   assignColumns(raw, raw.gutters);
   markGrid(raw);
   // 有框線的表格：整塊標成表格
@@ -687,6 +731,7 @@ function buildBlocks(items, allRules = []) {
     }
   }
   const lines = joined.sort((p, q) => (q.top - p.top) || (p.x0 - q.x0));
+  markAlgorithms(lines, rules);
   const cb = colBounds(lines);
   // 橫跨兩欄的內容（標題、作者）以整頁文字範圍為準
   let px0 = Infinity, px1 = -Infinity;
@@ -714,6 +759,9 @@ function buildBlocks(items, allRules = []) {
       const sz = Math.max(bl.size, ln.size);
       const ratio = ln.size / bl.size;
       if (ratio < 0.9 || ratio > 1.11) continue;
+      if (!!ln.algo !== !!lastLn.algo) continue;
+      // 演算法：上一行排到右邊界才可能是同一步驟折行
+      if (ln.algo && (lastLn.x1 < ln.algo.x1 - 5 * ln.size || /^\d+\s*:/.test(ln.text))) continue;
       // 句尾剛好換行成「… provided in / Table 3.」：接在還沒結束的上一行後面才算內文
       if (bareCaption && /[.!?:]$/.test(lastLn.text)) continue;
       const vgap = (lastLn.base - 0.25 * lastLn.size) - (ln.base + 0.75 * ln.size);
@@ -774,6 +822,7 @@ function buildBlocks(items, allRules = []) {
       id,
       grid: bl.grid,
       code: bl.code,
+      algo: !!bl.lines[0].algo,
       col: bl.col,
       x0: bl.x0, x1: bl.x1, y0: bl.bottom, y1: bl.top,
       size: bl.size,
@@ -845,6 +894,8 @@ function runsToTagged(runs, allBold, allItalic) {
 export function isTranslatable(block, opts = {}) {
   const t = block.text.trim();
   if (block.code) return false;
+  // 演算法的控制語句（8: end if、10: for …）：保留原文，縮排與符號才不會亂
+  if (block.algo && /^(\d+\s*:?\s*)?(end|for|foreach|while|if|else|elif|repeat|until|return|function|procedure|loop|do|then|break|continue)\b/i.test(t)) return false;
   if (block.grid && !opts.translateGrid) return false;
   // 表格裡一行同時包含好幾格數字（例如「7 47 3 2 2.13」）：翻譯時數字常被吃掉，保留原文
   if (block.grid && /(?:^|\s)[\d.,~%×µ]+(?:\s+[\d.,~%×µ]+){2,}(?:\s|$)/.test(t)) return false;
@@ -867,6 +918,8 @@ export function isTranslatable(block, opts = {}) {
   // 數學式：有運算符號、卻幾乎沒有一般英文單字（例如「ye p = ys p + ap, ye p ≤ A ∀p ∈ P (6)」）
   const proseWords = (t.match(/\b[A-Za-z]{4,}\b/g) || []).length;
   if (/[=≤≥≠∀∈∉∑∏∫⇒∪∩⊆√]/.test(t) && proseWords < 2) return false;
+  // 公式的一部分（「maximize_θ Ê_t」）：帶上下標、整塊只有一個單字
+  if (/<su[bp]>/.test(block.src || "") && words <= 1 && t.length < 40) return false;
   // 看起來像程式碼（大量符號、底線、括號）
   const codeChars = (t.match(/[{}();=_<>\[\]#]/g) || []).length;
   if (codeChars / t.length > 0.12 && /[;{}]|\w\(/.test(t)) return false;

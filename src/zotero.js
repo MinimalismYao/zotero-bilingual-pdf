@@ -434,6 +434,18 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
       onStatus: (t, p) => ui.set(t, p),
     });
 
+    // 本機工具要求重做時，直接更新原本那份譯文（Zotero 同步時會發現檔案變了並上傳）；
+    // 使用者已經在上面做註解的不覆寫，另外產生一份
+    if (cachedOnly && redo) {
+      const old = await findExisting(att, fileName);
+      if (old && !old.getAnnotations().length) {
+        const path = await old.getFilePathAsync();
+        await IOUtils.write(path, result.bytes, { tmpPath: path + ".tmp" });
+        ui.done(`${short}：已更新譯文 PDF（沒有使用額度）`);
+        return { status: "updated", key: old.key, segments: result.segments, bytes: result.bytes.length };
+      }
+    }
+
     const tmp = PathUtils.join(Zotero.getTempDirectory().path, `zbp-${Date.now()}-${fileName}`);
     await IOUtils.write(tmp, result.bytes);
     const parentItemID = att.parentItemID || undefined;
