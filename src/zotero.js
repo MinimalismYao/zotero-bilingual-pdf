@@ -386,7 +386,8 @@ async function findExisting(att, outName) {
 }
 
 // redo：""＝已有譯文就直接開啟；"layout"＝重做 PDF，沿用已存的段落；"all"＝全部重翻
-async function translateOne(item, providerName, { auto = false, attachment = null, redo = "", batch = false } = {}) {
+// cachedOnly：只用已存的譯文產生 PDF，缺任何一段就停下，保證不會用到額度
+async function translateOne(item, providerName, { auto = false, attachment = null, redo = "", batch = false, cachedOnly = false } = {}) {
   const att = attachment || await findPdf(item);
   const title = (item.getDisplayTitle ? item.getDisplayTitle() : item.getField("title")) || "PDF";
   const short = title.length > 40 ? title.slice(0, 40) + "…" : title;
@@ -406,9 +407,9 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
     if (existing) {
       ui.done(`${short}：已經有譯文，直接開啟（沒有使用額度）`);
       if (!auto && !batch) Zotero.Reader.open(existing.id);
-      return;
+      return { status: "exists", key: existing.key };
     }
-    const provider = await makeProviderChain(providerName, (from, to, e) => {
+    const provider = cachedOnly ? { name: "已存譯文" } : await makeProviderChain(providerName, (from, to, e) => {
       Zotero.debug(`[雙語翻譯] ${from} 不能用，改用 ${to}：${e.message}`);
       ui.set(`${from} 不能用，改用 ${to}`);
     });
@@ -423,7 +424,7 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
       { targetLang, autoTerms, glossary: pref("glossary", ""), extraPrompt: pref("extraPrompt", "") }, { fresh: redo === "all" });
     const result = await translatePdf({
       pdfjsLib, pdfBytes, fontBytes, provider, targetLang,
-      layout, cache, autoTerms,
+      layout, cache, autoTerms, cachedOnly,
       skipReferences: pref("skipReferences", true),
       translateGrid: pref("translateGrid", false),
       concurrency: isCli ? Math.min(2, Number(pref("concurrency", 3)) || 1) : Number(pref("concurrency", 3)) || 3,
@@ -449,9 +450,11 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
     const termNote = result.autoTerms?.count ? `，統一 ${result.autoTerms.count} 個術語` : "";
     ui.done(`${short}：${auto ? "自動翻譯" : ""}完成（${result.segments} 段，其中 ${result.cached} 段用已存的譯文${termNote}）`);
     if (auto ? pref("auto.openAfter", false) : !batch && pref("openAfter", true)) Zotero.Reader.open(newAtt.id);
+    return { status: "created", key: newAtt.key, segments: result.segments, bytes: result.bytes.length };
   } catch (e) {
     Zotero.logError(e);
     ui.fail(e.message || e);
+    return { status: "error", message: String(e.message || e) };
   }
 }
 
@@ -466,6 +469,21 @@ function enqueue(job) {
 export function run(items, providerName, options = {}) {
   const list = (items || []).filter(Boolean);
   return Promise.all(list.map((it) => enqueue(() => translateOne(it, providerName, { ...options, batch: list.length > 1 }))));
+}
+
+/**
+ * 給本機工具用（見 bootstrap.js 的 /zbp/attach）：用已存的譯文產生雙語 PDF，掛到該文獻底下。
+ * keys：個人文庫裡 PDF 附件的 key。不會用到額度，也不會開啟 PDF。
+ */
+export async function attachCached(keys, { redo = false } = {}) {
+  const out = [];
+  for (const key of keys) {
+    const att = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, key);
+    if (!att || att.deleted || !att.isPDFAttachment()) { out.push({ source: key, status: "error", message: "找不到這個 PDF 附件" }); continue; }
+    const r = await enqueue(() => translateOne(att, undefined, { redo: redo ? "layout" : "", batch: true, cachedOnly: true }));
+    out.push({ source: key, ...r });
+  }
+  return out;
 }
 
 // ---------- 新增條目時自動翻譯 ----------
@@ -541,4 +559,4 @@ export async function testConnection(providerName) {
   return `${p.name} 連線成功：${out[0]}`;
 }
 
-globalThis.ZoteroBilingualPDF = { run, testConnection, listAgyModels, listCodexModels, claudeStatus, onItemsAdded };
+globalThis.ZoteroBilingualPDF = { run, attachCached, testConnection, listAgyModels, listCodexModels, claudeStatus, onItemsAdded };

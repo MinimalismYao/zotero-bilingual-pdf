@@ -1,12 +1,14 @@
 // 把譯文放回原本的位置，並產生「左原文、右譯文」的雙語 PDF。
 import {
-  PDFDocument, rgb, degrees, StandardFonts,
+  PDFDocument, PDFPage, PDFArray, PDFName, rgb, degrees, StandardFonts,
   pushGraphicsState, popGraphicsState, setLineWidth, setStrokingColor, setTextRenderingMode, TextRenderingMode,
 } from "pdf-lib";
 import { fontkit } from "./font.js";
 import { hideTextInPage } from "./contentStream.js";
 
 const CJK = /[⺀-鿿豈-﫿＀-￯　-〿]/;
+// TeX 數學字型裡 pdf.js 對不到 Unicode 的符號，會以原始字碼（控制字元）出現
+export const CTRL_MATH = { "\u0000": "\u2212", "\u0001": "\u00b7", "\u0002": "[", "\u0003": "]", "\u000f": "\u03b5", "\u0016": "", "\u001c": "‹‹", "\u001d": "››" };
 const NO_LINE_START = /^[，。、；：！？）」』】》,.;:!?)\]}%]/;
 
 /**
@@ -37,7 +39,8 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
     if (ok === undefined) { try { helv.encodeText(ch); ok = true; } catch (e) { ok = false; } helvOK.set(ch, ok); }
     return ok;
   };
-  const SUBST = { "\u2217": "*", "\u2212": "-", "\u2010": "-", "\u2011": "-", "\ufb01": "fi", "\ufb02": "fl", "\ufb00": "ff", "\ufb03": "ffi", "\u00a0": " ", "\u2009": " ", "\u200b": "" };
+  const SUBST = {
+    ...CTRL_MATH, "\u2217": "*", "\u2212": "-", "\u2010": "-", "\u2011": "-", "\ufb01": "fi", "\ufb02": "fl", "\ufb00": "ff", "\ufb03": "ffi", "\u00a0": " ", "\u2009": " ", "\u200b": "" };
   const fonts = {
     pick(ch) {
       if (ch === " " || charset.has(ch.codePointAt(0))) return font;
@@ -71,6 +74,13 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
   const color = opts.textColor ? rgb(...opts.textColor) : rgb(0.08, 0.08, 0.08);
 
   const docPages = doc.getPages();
+  // 先留一份原文頁面（只複製頁面字典，圖片與字型仍是同一份），雙語版才不會把每張圖存兩次
+  const origPages = opts.layout === "mono" ? [] : docPages.map((p) => {
+    const leaf = p.node.clone(doc.context);
+    const contents = leaf.lookup(PDFName.of("Contents"));
+    if (contents instanceof PDFArray) leaf.set(PDFName.of("Contents"), contents.clone(doc.context));
+    return PDFPage.of(leaf, doc.context.register(leaf), doc);
+  });
   const stats = { hidden: 0, fallbackPages: 0 };
 
   for (const pg of pages) {
@@ -91,6 +101,8 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
         // 這一塊的原文藏不起來（例如出版社蓋上去的頁首、掃描檔）→ 用白底蓋住再寫譯文
         page.drawRectangle({ x: b.x0 - 1, y: b.y0 - 1, width: b.x1 - b.x0 + 2, height: b.y1 - b.y0 + 2, color: rgb(1, 1, 1) });
       }
+      // 行內分數已改寫成 a/b：原本的分數線是圖形、藏不掉，蓋掉
+      for (const r of b.bars || []) page.drawRectangle({ x: r.x0 - 0.5, y: r.y - 0.8, width: r.x1 - r.x0 + 1, height: 1.6, color: rgb(1, 1, 1) });
       // 沿用原文顏色（例如藍色標題）；接近黑色就用預設深灰
       let c = color;
       if (pr.color && Math.max(...pr.color) - Math.min(...pr.color) > 0.12) c = rgb(...pr.color);
@@ -107,21 +119,20 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
     });
   }
 
-  const translatedBytes = await doc.save({ useObjectStreams: false });
-  if (opts.layout === "mono") return translatedBytes;
+  if (opts.layout === "mono") return doc.save({ useObjectStreams: false });
 
   // 組雙語版
   const out = await PDFDocument.create();
-  const orig = await PDFDocument.load(originalBytes, { ignoreEncryption: true });
-  const trans = await PDFDocument.load(translatedBytes);
-  const op = orig.getPages();
-  const tp = trans.getPages();
+  await doc.flush(); // 把用到的中文字型寫進 doc，才能一起複製過去
+  const op = origPages;
+  const tp = docPages;
   const box = (p) => {
     const c = p.getCropBox();
     return { left: c.x, bottom: c.y, right: c.x + c.width, top: c.y + c.height };
   };
-  const eo = await out.embedPages(op, op.map(box));
-  const et = await out.embedPages(tp, tp.map(box));
+  // 一次嵌入全部頁面：同一次呼叫裡，左右兩頁共用的圖片只會複製一份
+  const embedded = await out.embedPages([...op, ...tp], [...op, ...tp].map(box));
+  const eo = embedded.slice(0, op.length), et = embedded.slice(op.length);
   for (let i = 0; i < op.length; i++) {
     const w = eo[i].width, h = eo[i].height;
     if (opts.layout === "alternate") {
@@ -133,7 +144,7 @@ export async function composeTranslatedPdf(originalBytes, pages, fontBytes, opts
       p.drawPage(et[i], { x: w, y: 0 });
     }
   }
-  out.setTitle((orig.getTitle() || "Translated") + " (bilingual)");
+  out.setTitle((doc.getTitle() || "Translated") + " (bilingual)");
   out.setProducer("Zotero Bilingual PDF Translator");
   const bytes = await out.save();
   bytes.stats = stats;

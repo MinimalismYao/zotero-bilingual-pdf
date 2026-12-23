@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "雙語 PDF 翻譯 (Bilingual PDF Translator)（自用版）",
-  "version": "1.9.5.2",
+  "version": "1.9.5.3",
   "description": "用 ChatGPT、Claude 或 Antigravity 把論文 PDF 翻譯成保留原版面的左右對照雙語 PDF",
   "author": "YING",
   "icons": {

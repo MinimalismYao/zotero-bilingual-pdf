@@ -43,7 +43,8 @@ const Subprocess = { async pathSearch() { throw new Error("no"); },
       stderr: { readString: async () => "" }, wait: () => ready, kill() {} };
   } };
 const Zotero = { isLinux: true, Prefs: { get: (k) => prefs[k.replace(P, "")] }, DataDirectory: { dir: TMP }, getTempDirectory: () => ({ path: TMP }),
-  Items: { get: (x) => items.get(x) },
+  Libraries: { userLibraryID: 1 },
+  Items: { get: (x) => items.get(x), getByLibraryAndKeyAsync: async (_, k) => [...items.values()].find((i) => i.key === k) || false },
   Attachments: { async importFromFile(o) { titles.push(o.title); const f = path.join(TMP, `out-${nextId}.pdf`); fs.copyFileSync(o.file, f);
     return mkAtt({ parentItemID: o.parentItemID, title: o.title, file: f, attachmentFilename: o.fileBaseName + ".pdf" }); } },
   Reader: { open: (id) => opened.push(id) },
@@ -76,6 +77,11 @@ prefs.layout = "mono"; reset(); await run(a); assert.equal(nCalls(), 0); assert.
 prefs.skipReferences = false; reset(); await run(a, { redo: "layout" }); const extra = segs("codex"); assert.ok(extra.every((s) => !everything.includes(s))); prefs.skipReferences = true; pass(`改成也翻參考文獻：只送新增的 ${extra.length} 段`);
 prefs.glossary = "cell = 細胞"; reset(); await run(a, { redo: "layout" }); assert.ok(nCalls() > 0); delete prefs.glossary; pass("改術語表後重做：會重新翻譯（設定不同，不能沿用）");
 reset(); await run(a, { redo: "all" }); assert.equal(nCalls(), full); pass("全部重新翻譯：重新呼叫");
+const attach = (k, o) => ctx.ZoteroBilingualPDF.attachCached([k], o).then((r) => r[0]);
+reset(); const fresh = paper(); let r1 = await attach(fresh.key); assert.equal(r1.status, "error"); assert.match(r1.message, /沒有譯文/); assert.equal(nCalls(), 0); assert.equal(titles.length, 0); pass("attachCached 遇到沒翻過的論文：停下，0 次呼叫、不產生附件");
+await run(fresh); const own = items.get(fresh.parentItemID).children.find((i) => i !== fresh.id); items.delete(own); items.get(fresh.parentItemID).children.splice(1);
+reset(); r1 = await attach(fresh.key); assert.equal(r1.status, "created"); assert.equal(nCalls(), 0); assert.equal(opened.length, 0); assert.equal(items.get(Math.max(...items.keys())).parentItemID, fresh.parentItemID);
+r1 = await attach(fresh.key); assert.equal(r1.status, "exists"); assert.equal(titles.length, 1); assert.equal((await attach("NOPE")).status, "error"); pass("attachCached：用已存譯文掛到原文獻底下，0 次呼叫；重複執行不會多一份");
 
 reset({ codex: 2 }); const b = paper(); await run(b); assert.deepEqual(fails, []); assert.equal(sent.codex.length, 2); assert.ok(sent.claude.length > 0);
 noRepeat([...segs("codex"), ...segs("claude")]); assert.match(titles[0], /Codex.*＋Claude/); pass(`Codex 中途額度用完：Claude 接手 ${segs("claude").length} 段，沒有重送`);

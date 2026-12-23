@@ -92,7 +92,7 @@ export function fontStyle(rawName) {
 }
 
 // ---------- 表格的橫線（top/mid/bottom rule）----------
-// 從繪圖指令找出「細長的水平線」：表格上下的框線大多是這種線。
+// 從繪圖指令找出「細長的水平線」：表格上下的框線大多是這種線；很短的則可能是分數線。
 function findRules(opList, OPS) {
   const mul = (m1, m2) => [
     m1[0] * m2[0] + m1[1] * m2[2], m1[0] * m2[1] + m1[1] * m2[3],
@@ -105,7 +105,7 @@ function findRules(opList, OPS) {
   const rules = [];
   const addSeg = (x0, y0, x1, y1) => {
     const [a, b] = [ap(ctm, x0, y0), ap(ctm, x1, y1)];
-    if (Math.abs(a[1] - b[1]) < 1.5 && Math.abs(a[0] - b[0]) > 30) {
+    if (Math.abs(a[1] - b[1]) < 1.5 && Math.abs(a[0] - b[0]) > 4) {
       rules.push({ x0: Math.min(a[0], b[0]), x1: Math.max(a[0], b[0]), y: (a[1] + b[1]) / 2 });
     }
   };
@@ -124,7 +124,7 @@ function findRules(opList, OPS) {
         if (op === OPS.rectangle) {
           const [x, y, w, h] = coords.slice(j, j + 4); j += 4;
           const [p0, p1] = [ap(ctm, x, y), ap(ctm, x + w, y + h)];
-          if (Math.abs(p1[1] - p0[1]) < 2 && Math.abs(p1[0] - p0[0]) > 30) {
+          if (Math.abs(p1[1] - p0[1]) < 2 && Math.abs(p1[0] - p0[0]) > 4) {
             rules.push({ x0: Math.min(p0[0], p1[0]), x1: Math.max(p0[0], p1[0]), y: (p0[1] + p1[1]) / 2 });
           }
         } else if (op === OPS.moveTo) { cx = coords[j++]; cy = coords[j++]; }
@@ -135,6 +135,48 @@ function findRules(opList, OPS) {
     }
   }
   return rules;
+}
+
+// ---------- 行內分數 ----------
+// 正文裡的小分數（分子、分母用上下標大小的字，中間一條短線）若照座標由左到右讀，
+// 上下兩列會交錯成亂碼 → 收成一個片段「(分子)/(分母)」。獨立成行的公式用正常大小的字，不受影響。
+function collapseFractions(items, rules) {
+  let out = items;
+  for (const r of rules) {
+    if (r.x1 - r.x0 > 250) continue;
+    // 分數線旁邊、基準線略低於分數線的正常大小文字
+    let main = null, best = Infinity;
+    for (const it of out) {
+      if (!it.str.trim() || it.runs || Math.abs(it.base - (r.y - 0.25 * it.size)) > 0.15 * it.size) continue;
+      const d = Math.max(r.x0 - it.x1, it.x0 - r.x1);
+      if (d > -1 && d < 1.5 * it.size && d < best) { best = d; main = it; }
+    }
+    if (!main) continue;
+    const sz = main.size;
+    const part = out.filter((it) => {
+      const cx = (it.x0 + it.x1) / 2;
+      return !it.runs && it.size < 0.86 * sz && cx > r.x0 - 1 && cx < r.x1 + 1 && Math.abs(it.base - r.y) < 1.2 * sz;
+    });
+    const side = (list) => {
+      if (!list.some((it) => it.str.trim())) return null;
+      const s = Math.max(...list.filter((it) => it.str.trim()).map((it) => it.size));
+      const base = list.find((it) => it.size === s && it.str.trim()).base;
+      const runs = itemsToRuns(list.slice().sort((p, q) => p.x0 - q.x0), s, base);
+      if (!runs.length) return null;
+      return runs.length === 1 && /^(\d[\d.]*|\p{L}+)$/u.test(runs[0].t) ? runs : [{ t: "(", b: false, i: false, s: "" }, ...runs, { t: ")", b: false, i: false, s: "" }];
+    };
+    const num = side(part.filter((it) => it.base > r.y)), den = side(part.filter((it) => it.base <= r.y));
+    if (!num || !den) continue;
+    const runs = [...num, { t: "/", b: false, i: false, s: "" }, ...den];
+    const drop = new Set(part);
+    out = out.filter((it) => !drop.has(it));
+    out.push({
+      ...main, str: runsText(runs), runs, bold: false, italic: false, mono: false,
+      x0: r.x0, x1: r.x1, bar: r,
+      top: Math.max(...part.map((it) => it.top)), bottom: Math.min(...part.map((it) => it.bottom)),
+    });
+  }
+  return out;
 }
 
 // 「Table N」標題旁邊、上下有成組橫線圍起來的區域 → 表格
@@ -314,13 +356,21 @@ function buildLines(items) {
   return lines;
 }
 
-// 上標/下標、圈圈數字（字小、垂直重疊、水平相鄰）併進主行
+// 上標/下標、圈圈數字（字小、垂直重疊、水平相鄰）併進主行。
+// 行距很緊時，下一行的上標也會碰到上一行 → 挑位置最像「緊跟在某個字後面的上／下標」的那一行
+function scriptFit(small, big) {
+  const dy = (small.base - big.base) / big.size;
+  let h = 2;
+  for (const it of big.items) if (it.str.trim()) h = Math.min(h, Math.abs(small.x0 - it.x1) / big.size);
+  return (dy >= 0 ? Math.abs(dy - 0.38) : Math.abs(dy + 0.18)) + 0.5 * h;
+}
 function mergeSmallIntoLines(lines) {
   let merged = true;
   while (merged) {
     merged = false;
     for (let a = 0; a < lines.length && !merged; a++) {
       const small = lines[a];
+      let host = null, fit = Infinity;
       for (let b = 0; b < lines.length; b++) {
         if (a === b) continue;
         const big = lines[b];
@@ -330,10 +380,13 @@ function mergeSmallIntoLines(lines) {
         if (vOverlap < 0.25 * small.size) continue;
         const gap = Math.max(small.x0 - big.x1, big.x0 - small.x1);
         if (gap > 0.6 * big.size) continue;
-        for (const it of small.items) addToLine(big, it, true);
+        const f = scriptFit(small, big);
+        if (f < fit) { fit = f; host = big; }
+      }
+      if (host) {
+        for (const it of small.items) addToLine(host, it, true);
         lines.splice(a, 1);
         merged = true;
-        break;
       }
     }
   }
@@ -395,7 +448,8 @@ function itemsToRuns(items, size, base) {
         !(CJK_RE.test(tail.slice(-1)) && CJK_RE.test(it.str[0]));
       if (needSpace) push(" ", it);
     }
-    push(it.str, it);
+    if (it.runs) runs.push(...it.runs.map((r) => ({ ...r })));
+    else push(it.str, it);
     prev = it;
   }
   for (const r of runs) r.t = r.t.replace(/\s+/g, " ");
@@ -432,6 +486,13 @@ function colBounds(lines) {
   return b;
 }
 
+// 一行實際有字的左右範圍（頭尾的空白片段不算）
+function inkSpan(ln) {
+  let x0 = Infinity, x1 = -Infinity;
+  for (const it of ln.items) if (it.str.trim()) { x0 = Math.min(x0, it.x0); x1 = Math.max(x1, it.x1); }
+  return x0 < x1 ? { x0, x1 } : { x0: ln.x0, x1: ln.x1 };
+}
+
 // ---------- 表格／圖內文字偵測 ----------
 const isMarker = (t) => /^([\dIVX]+(\.\d+)*\.?|[•·▪◦\-–*]|\(\w{1,3}\)|\[\d+\]|\(\d+\))$/.test(t.trim());
 
@@ -460,6 +521,14 @@ function markGrid(lines) {
     const words = (first.text.match(/[A-Za-z]{2,}/g) || []).length;
     if (cb && words >= 4 && first.x1 - first.x0 > 0.35 * (cb.x1 - cb.x0) && Math.abs(first.x0 - cb.x0) < 2 * first.size &&
       sb.every((x, i) => i === 0 || x.x0 - sb[i - 1].x1 < 2.5 * x.size)) return false;
+    // 第一段很短也一樣（「Here, θold」＋「is the vector of …」）：幾段之間沒有欄距、合起來排滿整欄、又有一串單字 → 內文
+    if (cb) {
+      const spans = sb.map(inkSpan).sort((p, q) => p.x0 - q.x0);
+      let end = spans[0].x1, tight = true;
+      for (const s of spans.slice(1)) { if (s.x0 - end > 0.9 * ln.size) tight = false; end = Math.max(end, s.x1); }
+      const prose = (sb.map((x) => x.text).join(" ").match(/[A-Za-z]{3,}/g) || []).length;
+      if (tight && prose >= 5 && Math.abs(spans[0].x0 - cb.x0) < 2 * ln.size && end - spans[0].x0 > 0.8 * (cb.x1 - cb.x0)) return false;
+    }
     return true;
   };
   const aligned = (a, b, tol = 2) => Math.abs(a.x0 - b.x0) < tol || Math.abs(a.x1 - b.x1) < tol ||
@@ -538,7 +607,13 @@ function rejoinPieces(lines) {
     for (const o of sorted) {
       if (used.has(o) || o.grid || o.code || o.col !== cur.col) continue;
       if (Math.abs(o.base - cur.base) > 0.35 * Math.max(o.size, cur.size)) continue;
-      const gap = Math.max(o.x0 - cur.x1, cur.x0 - o.x1);
+      const so = inkSpan(o), sc = inkSpan(cur);
+      let gap = Math.max(so.x0 - sc.x1, sc.x0 - so.x1);
+      // 「(…)²」：上標已先併進來、比右括號還靠右 → 只看正常大小的字來量間距
+      if (gap < -0.5 * cur.size) {
+        const main = inkSpan({ ...cur, items: cur.items.filter((it) => it.size > 0.86 * cur.size) });
+        gap = Math.max(so.x0 - main.x1, main.x0 - so.x1);
+      }
       if (gap < -0.5 * cur.size || gap > 3 * Math.max(o.size, cur.size)) continue;
       if (Math.max(o.size, cur.size) / Math.min(o.size, cur.size) > 1.6) continue;
       // 像作者列那樣、名字之間空很開：各自留在原位，不要接成一句（否則重畫時名字會擠在一起）
@@ -556,6 +631,7 @@ const HEADING_RE = /^((\d+(\.\d+)*\.?|[IVX]+\.|[A-Z]\.)\s+\S|(abstract|introduct
 // 「Figure 4:」「Table 2.」才是圖表標題；內文換行剛好以「Figure 16.4, every…」開頭的不是
 const CAPTION_RE = /^((figure|fig\.|table|listing|algorithm|tab\.)\s*[\dA-Z]+(?:\.\d+)*\s*[.:](?=\s|$)|\([a-z0-9]{1,2}\)\s+[A-Z])/i;
 const REAL_CAPTION_RE = /^(figure|fig\.|table|listing|algorithm|tab\.)\s*[\dA-Z]+(?:\.\d+)*\s*[.:]\s+\S+\s+\S+/i;
+const BARE_CAPTION_RE = /^(figure|fig\.|table|listing|algorithm|tab\.)\s*[\dA-Z]+(?:\.\d+)*\s*[.:]$/i;
 function isHeadingLine(ln) {
   const t = ln.text.trim();
   const words = t.split(/\s+/).length;
@@ -567,8 +643,9 @@ function isHeadingLine(ln) {
 }
 
 // ---------- 行 → 段落區塊 ----------
-function buildBlocks(items, rules = []) {
-  const raw = buildLines(items);
+function buildBlocks(items, allRules = []) {
+  const rules = allRules.filter((r) => r.x1 - r.x0 > 30);
+  const raw = buildLines(collapseFractions(items, allRules));
   assignColumns(raw, raw.gutters);
   markGrid(raw);
   // 有框線的表格：整塊標成表格
@@ -626,7 +703,8 @@ function buildBlocks(items, rules = []) {
     let best = null, bestGap = Infinity;
     // 項目符號（• ◦ ▪ ■ ●）開頭的行：新的條列項目，不接在上一段後面
     const bulletStart = /^\s*[•◦▪■●‣∙]\s*\S/.test(ln.text);
-    const startsNew = bulletStart || CAPTION_RE.test(ln.text) || (isHeadingLine(ln) && ln.x1 < ln.x0 + 0.85 * colW(ln.col));
+    const bareCaption = BARE_CAPTION_RE.test(ln.text.trim());
+    const startsNew = bulletStart || (CAPTION_RE.test(ln.text) && !bareCaption) || (isHeadingLine(ln) && ln.x1 < ln.x0 + 0.85 * colW(ln.col));
     const boldLead = ln.startsBold && !ln.allBold; // 粗體引導句開頭的新段落
     for (const bl of (ln.grid || ln.spread || startsNew) ? [] : blocks) {
       if (bl.grid || bl.spread || bl.code !== !!ln.code) continue;
@@ -636,6 +714,8 @@ function buildBlocks(items, rules = []) {
       const sz = Math.max(bl.size, ln.size);
       const ratio = ln.size / bl.size;
       if (ratio < 0.9 || ratio > 1.11) continue;
+      // 句尾剛好換行成「… provided in / Table 3.」：接在還沒結束的上一行後面才算內文
+      if (bareCaption && /[.!?:]$/.test(lastLn.text)) continue;
       const vgap = (lastLn.base - 0.25 * lastLn.size) - (ln.base + 0.75 * ln.size);
       if (vgap < -0.45 * sz || vgap > 0.9 * sz) continue;
       const lead = lastLn.base - ln.base;
@@ -703,6 +783,7 @@ function buildBlocks(items, rules = []) {
       src: runsToTagged(runs, bold, italic), // 送去翻譯的文字（粗斜體以 <b>/<i> 標記）
       bold, italic,
       align: centered ? "center" : "left",
+      bars: bl.lines.flatMap((l) => l.items.filter((it) => it.bar).map((it) => it.bar)), // 行內分數的橫線，回填譯文時要蓋掉
       colX0: c.x0, colX1: c.x1, // 欄位左右界：單行短句可以往右延伸，不必縮小字
     };
   });

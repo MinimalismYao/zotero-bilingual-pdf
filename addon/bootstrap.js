@@ -75,6 +75,7 @@ async function startup({ id, rootURI: r }) {
   }
 
   for (const win of Zotero.getMainWindows()) onMainWindowLoad({ window: win });
+  registerEndpoint();
 
   // 監聽「新增條目」：有新的 PDF 附件時自動翻譯（設定裡可開關）
   notifierID = Zotero.Notifier.registerObserver({
@@ -86,6 +87,34 @@ async function startup({ id, rootURI: r }) {
       try { api(win).onItemsAdded(ids); } catch (e) { Zotero.logError(e); }
     },
   }, ["item"], "zotero-bilingual-pdf");
+}
+
+// 本機工具把譯文存進快取後，用這個入口請外掛產生 PDF 並掛到文獻底下（之後 Zotero 照常同步）：
+//   POST http://127.0.0.1:23119/zbp/attach  {"keys": ["PDF 附件的 key", …], "redo": false}
+// 只在使用者開啟「允許此電腦上的其他應用程式與 Zotero 通訊」時有效；只用已存的譯文，不會用到額度。
+// 網頁送來的請求由 Zotero 自己擋掉（未設定 allowRequestsFromUnsafeWebContent）。
+var ATTACH_PATH = "/zbp/attach";
+function registerEndpoint() {
+  const Endpoint = function () {};
+  Endpoint.prototype = {
+    supportedMethods: ["POST"],
+    supportedDataTypes: ["application/json"],
+    init: async function (request) {
+      const reply = (status, data) => [status, "application/json", JSON.stringify(data)];
+      if (!Zotero.Prefs.get("httpServer.localAPI.enabled")) return reply(403, { error: "Local API is not enabled" });
+      const keys = request.data && request.data.keys;
+      if (!Array.isArray(keys) || !keys.length || !keys.every((k) => /^[A-Z0-9]{8}$/.test(k))) return reply(400, { error: "keys must be a list of item keys" });
+      const win = Zotero.getMainWindow();
+      if (!win) return reply(503, { error: "Zotero window is not open" });
+      try {
+        return reply(200, { results: await api(win).attachCached(Array.from(keys), { redo: request.data.redo === true }) });
+      } catch (e) {
+        Zotero.logError(e);
+        return reply(500, { error: String(e.message || e) });
+      }
+    },
+  };
+  Zotero.Server.Endpoints[ATTACH_PATH] = Endpoint;
 }
 
 function onMainWindowLoad({ window: win }) {
@@ -135,4 +164,5 @@ function shutdown() {
   menuIDs = [];
   for (const win of Zotero.getMainWindows()) onMainWindowUnload({ window: win });
   delete Zotero.BilingualPDF;
+  delete Zotero.Server.Endpoints[ATTACH_PATH];
 }
