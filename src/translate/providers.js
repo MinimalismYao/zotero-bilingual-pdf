@@ -233,7 +233,7 @@ export function findOutputText(data) {
  * 把所有段落分批送出，失敗時自動切小批重試。
  * @returns {Promise<string[]>}
  */
-export async function translateAll(provider, texts, targetLang, { maxChars = 3500, maxItems = 40, concurrency = 3, onProgress, sleep, isCancelled } = {}) {
+export async function translateAll(provider, texts, targetLang, { maxChars = 3500, maxItems = 40, concurrency = 3, onProgress, onBatch, sleep, isCancelled } = {}) {
   const results = new Array(texts.length).fill("");
   const batches = [];
   let cur = [], curLen = 0;
@@ -249,6 +249,7 @@ export async function translateAll(provider, texts, targetLang, { maxChars = 350
     try {
       const out = await provider.translateBatch(idxs.map((i) => texts[i]), targetLang);
       idxs.forEach((i, k) => { results[i] = out[k]; });
+      if (onBatch) await onBatch(idxs.map((i) => texts[i]), out);
     } catch (e) {
       if (e.status === 401 || e.status === 403) throw e; // 金鑰錯誤直接停
       if (e.status === 429 || e.status >= 500) {
@@ -374,12 +375,12 @@ export function createChatGPTAny(cfg, http) {
 // ---------- Claude Code CLI（用 Claude 訂閱額度） ----------
 /**
  * claude -p：系統提示寫在檔案裡（避免 Windows 命令列太長、引號出問題），段落從 stdin 送進去。
- * 關掉所有工具與 MCP，不存對話紀錄，純翻譯。
+ * 關掉所有工具與 MCP，也不載入個人設定（CLAUDE.md、hooks），每次呼叫的固定開銷較小；不存對話紀錄，純翻譯。
  */
 export function claudeArgs(cfg, sysFile, lean = false) {
   const args = ["-p", "--output-format", "json"];
   if (sysFile) args.push("--system-prompt-file", sysFile);
-  if (!lean) args.push("--disallowedTools", "*", "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk");
+  if (!lean) args.push("--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk");
   if (cfg.cliModel) args.push("--model", cfg.cliModel);
   if (cfg.effort && !lean) args.push("--effort", cfg.effort);
   return args;
@@ -438,7 +439,7 @@ function createClaudeCli(cfg) {
         } catch (e) {
           // 舊版 claude 不認識某些參數（--effort、--permission-mode…）：只留最基本的參數再試一次
           const why = (res.stderr || "") + " " + (e.cliOutput || "");
-          if (e.status === 429 || !/unknown option|unrecognized|invalid (value|option|argument)|not supported|effort|permission-mode|disallowed|system-prompt/i.test(why)) throw e;
+          if (e.status === 429 || !/unknown option|unrecognized|invalid (value|option|argument)|not supported|effort|permission-mode|setting-sources|tools|system-prompt/i.test(why)) throw e;
           res = await run(claudeArgs(cfg, null, true), sys + "\n\n" + input);
           return parseClaudeOutput(res, segments.length);
         }

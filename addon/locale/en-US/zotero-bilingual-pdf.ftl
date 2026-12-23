@@ -8,3 +8,7 @@ zbp-menu-claude =
     .label = Translate with Claude (bilingual)
 zbp-menu-settings =
     .label = Bilingual PDF Settings…
+zbp-menu-redo-layout =
+    .label = Rebuild translated PDF (reuse saved translation)
+zbp-menu-redo-all =
+    .label = Translate again from scratch (uses quota)

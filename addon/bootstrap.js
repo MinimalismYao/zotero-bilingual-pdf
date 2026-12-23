@@ -1,6 +1,6 @@
 /* global Zotero, Services */
 // Zotero 7–11 啟動腳本
-var ZBP_ID = "bilingual-pdf@zotero-plugin.local";
+var ZBP_ID = "bilingual-pdf-local@zotero-plugin.local";
 var ZBP_FTL = "zotero-bilingual-pdf.ftl";
 var rootURI = null;
 var menuIDs = [];
@@ -44,10 +44,10 @@ async function startup({ id, rootURI: r }) {
 
   if (Zotero.MenuManager) {
     // Zotero 8 以後的官方選單 API
-    const cmd = (provider) => (event, context) => {
+    const cmd = (provider, options) => (event, context) => {
       const win = (event && event.target && event.target.ownerGlobal) || Zotero.getMainWindow();
       const items = (context && context.items) || selectedItems(win);
-      api(win).run(items, provider);
+      api(win).run(items, provider, options);
     };
     menuIDs.push(Zotero.MenuManager.registerMenu({
       menuID: "zbp-item-menu",
@@ -60,6 +60,8 @@ async function startup({ id, rootURI: r }) {
           { menuType: "menuitem", l10nID: "zbp-menu-chatgpt", onCommand: cmd("chatgpt") },
           { menuType: "menuitem", l10nID: "zbp-menu-antigravity", onCommand: cmd("antigravity") },
           { menuType: "menuitem", l10nID: "zbp-menu-claude", onCommand: cmd("claude") },
+          { menuType: "menuitem", l10nID: "zbp-menu-redo-layout", onCommand: cmd(undefined, { redo: "layout" }) },
+          { menuType: "menuitem", l10nID: "zbp-menu-redo-all", onCommand: cmd(undefined, { redo: "all" }) },
           { menuType: "menuitem", l10nID: "zbp-menu-settings", onCommand: () => openSettings() },
         ],
       }],
@@ -109,6 +111,8 @@ function onMainWindowLoad({ window: win }) {
   add("用 ChatGPT 翻譯（雙語對照）", () => api(win).run(selectedItems(win), "chatgpt"));
   add("用 Antigravity 翻譯（雙語對照）", () => api(win).run(selectedItems(win), "antigravity"));
   add("用 Claude 翻譯（雙語對照）", () => api(win).run(selectedItems(win), "claude"));
+  add("重做譯文 PDF（沿用已存的譯文）", () => api(win).run(selectedItems(win), undefined, { redo: "layout" }));
+  add("全部重新翻譯（會再用一次額度）", () => api(win).run(selectedItems(win), undefined, { redo: "all" }));
   popup.appendChild(XUL("menuseparator"));
   add("翻譯設定…", () => openSettings());
   menu.appendChild(popup);

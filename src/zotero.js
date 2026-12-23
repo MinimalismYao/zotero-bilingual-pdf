@@ -4,6 +4,8 @@ import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import * as pdfjsWorker from "pdfjs-dist/legacy/build/pdf.worker.mjs";
 import { translatePdf } from "./pipeline.js";
 import { createChatGPTAny, createAntigravity, createClaude, codexLeanArgs } from "./translate/providers.js";
+import { withFallback } from "./translate/fallback.js";
+import { openCache } from "./cache.js";
 import { DEFAULT_FONT_CANDIDATES, prepareFontBytes } from "./pdf/font.js";
 
 // 讓 pdf.js 在主執行緒執行（不另開 Worker）
@@ -88,6 +90,27 @@ async function firstExisting(list) {
   return "";
 }
 
+// nvm 與 VS Code 擴充套件的安裝路徑帶版本號，升級就會變：每次現找，取最新的一個
+async function newestIn(dir, match, tail) {
+  let kids = [];
+  try { kids = await IOUtils.getChildren(dir); } catch (e) { return ""; }
+  const found = kids.filter((p) => match.test(PathUtils.filename(p)))
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  return firstExisting(found.map((p) => PathUtils.join(p, ...tail)));
+}
+const findInNvm = (name) => newestIn(PathUtils.join(home(), ".nvm", "versions", "node"), /^v\d/, ["bin", name]);
+async function findCodexInVSCode() {
+  const base = Zotero.isWin ? env("USERPROFILE") : home();
+  if (!base) return "";
+  const os = Zotero.isWin ? "windows" : Zotero.isMac ? "macos" : "linux";
+  for (const arch of Zotero.isMac ? ["aarch64", "x86_64"] : ["x86_64", "aarch64"]) {
+    const p = await newestIn(PathUtils.join(base, ".vscode", "extensions"), /^openai\.chatgpt-/,
+      ["bin", `${os}-${arch}`, Zotero.isWin ? "codex.exe" : "codex"]);
+    if (p) return p;
+  }
+  return "";
+}
+
 async function pathSearch(name) {
   try {
     const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
@@ -118,11 +141,11 @@ async function findCodex() {
       vend && PathUtils.join(vend, "x86_64-pc-windows-msvc", "codex", "codex.exe"),
       vend && PathUtils.join(vend, "aarch64-pc-windows-msvc", "codex", "codex.exe"),
       appdata && PathUtils.join(appdata, "npm", "codex.cmd"),
-    ])) || (await pathSearch("codex.exe")) || (await pathSearch("codex.cmd"));
+    ])) || (await pathSearch("codex.exe")) || (await pathSearch("codex.cmd")) || (await findCodexInVSCode());
   }
   return (await firstExisting(["/opt/homebrew/bin/codex", "/usr/local/bin/codex",
     h && PathUtils.join(h, ".local", "bin", "codex"), h && PathUtils.join(h, ".npm-global", "bin", "codex"),
-    h && PathUtils.join(h, ".volta", "bin", "codex"), "/usr/bin/codex"])) || (await pathSearch("codex"));
+    h && PathUtils.join(h, ".volta", "bin", "codex"), "/usr/bin/codex"])) || (await findInNvm("codex")) || (await pathSearch("codex")) || (await findCodexInVSCode());
 }
 
 async function findClaude() {
@@ -139,7 +162,7 @@ async function findClaude() {
     h && PathUtils.join(h, ".local", "bin", "claude"), h && PathUtils.join(h, ".claude", "local", "claude"),
     "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
     h && PathUtils.join(h, ".npm-global", "bin", "claude"), h && PathUtils.join(h, ".volta", "bin", "claude"), "/usr/bin/claude",
-  ])) || (await pathSearch("claude"));
+  ])) || (await findInNvm("claude")) || (await pathSearch("claude"));
 }
 
 export async function claudeStatus() {
@@ -171,6 +194,19 @@ export async function listAgyModels() {
   const r = await runCommand(agy, ["models"], { workdir: await cliWorkdir(), timeoutMs: 60000 });
   const text = (r.stdout || r.stderr || "").replace(/\x1b\[[0-9;]*m/g, "").trim();
   return text || `（沒有輸出，結束碼 ${r.exitCode}）`;
+}
+
+/** 沒填模型時：設定檔的預設模型若已不在帳號可用清單裡，改用清單第一個（否則 codex 會直接回錯誤） */
+async function codexModel() {
+  const custom = pref("openai.cliModel", "");
+  if (custom) return custom;
+  try {
+    const cfgText = await readTextSafe(PathUtils.join(codexHome(), "config.toml"));
+    const def = (cfgText.split(/\n\s*\[/)[0].match(/^\s*model\s*=\s*["']([^"']+)["']/m) || [])[1] || "";
+    const usable = JSON.parse(await readTextSafe(PathUtils.join(codexHome(), "models_cache.json"))).models
+      .filter((m) => m.visibility === "list" && m.slug).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99)).map((m) => m.slug);
+    return !def || usable.includes(def) ? "" : usable[0] || "";
+  } catch (e) { return ""; }
 }
 
 export async function listCodexModels() {
@@ -244,7 +280,7 @@ export async function makeProvider(name) {
     extraPrompt,
     glossary,
     codexPath: mode === "cli" ? await findCodex() : "",
-    cliModel: pref("openai.cliModel", ""),
+    cliModel: mode === "cli" ? await codexModel() : "",
     effort: pref("openai.effort", "low"),
     workdir: mode === "cli" ? await cliWorkdir() : undefined,
     runCommand,
@@ -255,11 +291,37 @@ export async function makeProvider(name) {
   }, http);
 }
 
+/** 主要服務＋額度用完時接手的服務（ChatGPT 與 Claude 互為備援） */
+async function makeProviderChain(name, onSwitch) {
+  const which = name || pref("provider", "chatgpt");
+  const main = await makeProvider(which);
+  const backup = { chatgpt: "claude", claude: "chatgpt" }[which];
+  if (!backup || !pref("fallback", true)) return main;
+  const second = await makeProvider(backup);
+  const c = second.cfg;
+  // 沒安裝（或沒填 API Key）的服務不拿來接手，免得它的錯誤蓋掉真正的原因
+  if (!(c.claudePath || c.codexPath || c.apiKey)) return main;
+  return withFallback([main, second], onSwitch);
+}
+
+// 譯文快取放在 Zotero 資料夾底下的 zbp-cache（不會同步到其他電腦）
+const cacheStore = {
+  dir: () => PathUtils.join(Zotero.DataDirectory.dir, "zbp-cache"),
+  read(name) { return readTextSafe(PathUtils.join(this.dir(), name)); },
+  async write(name, text) {
+    await IOUtils.makeDirectory(this.dir(), { ignoreExisting: true });
+    const path = PathUtils.join(this.dir(), name);
+    await IOUtils.writeUTF8(path, text, { tmpPath: path + ".tmp" });
+  },
+};
+
 async function loadFont(targetLang) {
   const custom = pref("fontPath", "");
   const list = custom ? [custom]
     : Zotero.isWin ? DEFAULT_FONT_CANDIDATES.win
-      : Zotero.isMac ? DEFAULT_FONT_CANDIDATES.mac : DEFAULT_FONT_CANDIDATES.linux;
+      : Zotero.isMac ? DEFAULT_FONT_CANDIDATES.mac
+        // tools/make_font.py 產生的字型可以只嵌入用到的字，譯文 PDF 小很多
+        : [PathUtils.join(home(), ".local", "share", "zbp", "NotoSansTC-Regular.ttf"), ...DEFAULT_FONT_CANDIDATES.linux];
   let lastErr = null;
   for (const p of list) {
     try {
@@ -302,8 +364,9 @@ function progress(title) {
 }
 
 // 外掛自己產生的譯文附件，不要再拿去翻譯
-const OUTPUT_TITLE_RE = /^(雙語|譯文)對照 \(/;
-const OUTPUT_FILE_RE = / - (雙語|譯文)\.pdf$/i;
+const OUTPUT_TITLE_RE = /^(雙語|雙語交錯|譯文)對照 \(/;
+const OUTPUT_FILE_RE = / - (雙語|雙語交錯|譯文)( p\d+-\d+)?\.pdf$/i;
+const LAYOUT_SUFFIX = { side: "雙語", alternate: "雙語交錯", mono: "譯文" };
 const ownOutputIDs = new Set();
 function isOwnOutput(att) {
   return ownOutputIDs.has(att.id) ||
@@ -311,7 +374,19 @@ function isOwnOutput(att) {
     OUTPUT_FILE_RE.test(att.attachmentFilename || "");
 }
 
-async function translateOne(item, providerName, { auto = false, attachment = null } = {}) {
+/** 同一個 PDF、同樣版面與頁碼範圍，之前已經做好的譯文附件（檔案還在才算） */
+async function findExisting(att, outName) {
+  const parent = att.parentItemID && Zotero.Items.get(att.parentItemID);
+  if (!parent) return null;
+  for (const id of [...parent.getAttachments()].sort((x, y) => y - x)) { // 重做過的話有好幾份，取最新的
+    const a = Zotero.Items.get(id);
+    if (a && a.attachmentFilename === outName && isOwnOutput(a) && (await a.getFilePathAsync())) return a;
+  }
+  return null;
+}
+
+// redo：""＝已有譯文就直接開啟；"layout"＝重做 PDF，沿用已存的段落；"all"＝全部重翻
+async function translateOne(item, providerName, { auto = false, attachment = null, redo = "", batch = false } = {}) {
   const att = attachment || await findPdf(item);
   const title = (item.getDisplayTitle ? item.getDisplayTitle() : item.getField("title")) || "PDF";
   const short = title.length > 40 ? title.slice(0, 40) + "…" : title;
@@ -322,20 +397,35 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
     const path = await att.getFilePathAsync();
     if (!path) throw new Error("找不到 PDF 檔案（可能尚未下載到本機）");
     const targetLang = pref("targetLang", "繁體中文（台灣）");
-    const provider = await makeProvider(providerName);
+    const pr = String(pref("pageRange", "")).match(/^\s*(\d+)\s*[-–~]\s*(\d+)\s*$/);
+    const layout = pref("layout", "side");
+    const base = (att.attachmentFilename || "paper.pdf").replace(/\.pdf$/i, "");
+    const suffix = LAYOUT_SUFFIX[layout] || LAYOUT_SUFFIX.side;
+    const fileName = `${base} - ${suffix}${pr ? ` p${pr[1]}-${pr[2]}` : ""}.pdf`.replace(/[\\/:*?"<>|]/g, "_");
+    const existing = redo ? null : await findExisting(att, fileName);
+    if (existing) {
+      ui.done(`${short}：已經有譯文，直接開啟（沒有使用額度）`);
+      if (!auto && !batch) Zotero.Reader.open(existing.id);
+      return;
+    }
+    const provider = await makeProviderChain(providerName, (from, to, e) => {
+      Zotero.debug(`[雙語翻譯] ${from} 不能用，改用 ${to}：${e.message}`);
+      ui.set(`${from} 不能用，改用 ${to}`);
+    });
     const isCli = !!provider.isCli;
     ui.set(`使用 ${provider.name}`, 1);
     // 複製成本視窗的 Uint8Array，避免跨 realm 的型別檢查失敗
     const [pdfRaw, fontRaw] = await Promise.all([IOUtils.read(path), loadFont(targetLang)]);
     const pdfBytes = new Uint8Array(pdfRaw);
     const fontBytes = new Uint8Array(fontRaw);
-    const pr = String(pref("pageRange", "")).match(/^\s*(\d+)\s*[-–~]\s*(\d+)\s*$/);
+    const autoTerms = pref("autoGlossary", true);
+    const cache = await openCache(cacheStore, `${att.libraryID}/${att.key}`,
+      { targetLang, autoTerms, glossary: pref("glossary", ""), extraPrompt: pref("extraPrompt", "") }, { fresh: redo === "all" });
     const result = await translatePdf({
       pdfjsLib, pdfBytes, fontBytes, provider, targetLang,
-      layout: pref("layout", "side"),
+      layout, cache, autoTerms,
       skipReferences: pref("skipReferences", true),
       translateGrid: pref("translateGrid", false),
-      autoTerms: pref("autoGlossary", true),
       concurrency: isCli ? Math.min(2, Number(pref("concurrency", 3)) || 1) : Number(pref("concurrency", 3)) || 3,
       maxChars: isCli ? 6000 : 3500, // agy 每次啟動有固定開銷，批次大一點比較划算
       pageRange: pr ? [Number(pr[1]), Number(pr[2])] : null,
@@ -343,10 +433,6 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
       onStatus: (t, p) => ui.set(t, p),
     });
 
-    const base = (att.attachmentFilename || "paper.pdf").replace(/\.pdf$/i, "");
-    const layout = pref("layout", "side");
-    const suffix = layout === "mono" ? "譯文" : "雙語";
-    const fileName = `${base} - ${suffix}.pdf`.replace(/[\\/:*?"<>|]/g, "_");
     const tmp = PathUtils.join(Zotero.getTempDirectory().path, `zbp-${Date.now()}-${fileName}`);
     await IOUtils.write(tmp, result.bytes);
     const parentItemID = att.parentItemID || undefined;
@@ -354,15 +440,15 @@ async function translateOne(item, providerName, { auto = false, attachment = nul
       file: tmp,
       parentItemID,
       libraryID: parentItemID ? undefined : att.libraryID,
-      title: `${suffix}對照 (${provider.name})`,
+      title: `${suffix}對照 (${result.translated ? provider.name : "已存譯文"})`,
       fileBaseName: fileName.replace(/\.pdf$/, ""),
     });
     ownOutputIDs.add(newAtt.id);
     try { await IOUtils.remove(tmp); } catch (e) { /* ignore */ }
     if (result.autoTerms?.text && typeof Zotero.debug === "function") Zotero.debug("[雙語翻譯] 自動術語：\n" + result.autoTerms.text);
     const termNote = result.autoTerms?.count ? `，統一 ${result.autoTerms.count} 個術語` : "";
-    ui.done(`${short}：${auto ? "自動翻譯" : ""}完成（${result.segments} 段${termNote}）`);
-    if (auto ? pref("auto.openAfter", false) : pref("openAfter", true)) Zotero.Reader.open(newAtt.id);
+    ui.done(`${short}：${auto ? "自動翻譯" : ""}完成（${result.segments} 段，其中 ${result.cached} 段用已存的譯文${termNote}）`);
+    if (auto ? pref("auto.openAfter", false) : !batch && pref("openAfter", true)) Zotero.Reader.open(newAtt.id);
   } catch (e) {
     Zotero.logError(e);
     ui.fail(e.message || e);
@@ -377,9 +463,9 @@ function enqueue(job) {
   return p;
 }
 
-export function run(items, providerName) {
+export function run(items, providerName, options = {}) {
   const list = (items || []).filter(Boolean);
-  return Promise.all(list.map((it) => enqueue(() => translateOne(it, providerName))));
+  return Promise.all(list.map((it) => enqueue(() => translateOne(it, providerName, { ...options, batch: list.length > 1 }))));
 }
 
 // ---------- 新增條目時自動翻譯 ----------

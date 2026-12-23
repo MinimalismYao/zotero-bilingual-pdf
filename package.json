@@ -1,12 +1,12 @@
 {
   "name": "zotero-bilingual-pdf",
-  "version": "1.9.5",
+  "version": "1.9.5-2",
   "private": true,
   "description": "Zotero 外掛：用 ChatGPT、Claude 或 Antigravity 把論文 PDF 翻成保留原版面的左右對照雙語 PDF",
   "type": "module",
   "author": "YING",
   "license": "MIT",
-  "repository": "github:NightSky0425/zotero-bilingual-pdf",
+  "repository": "github:MinimalismYao/zotero-bilingual-pdf",
   "scripts": {
     "build": "node build.mjs",
     "test": "node test/terms-unit.mjs"

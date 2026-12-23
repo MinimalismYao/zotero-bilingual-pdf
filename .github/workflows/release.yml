@@ -1,10 +1,10 @@
-# 發布新版本：在 GitHub 建立一個 Release（標籤寫成 v1.9.4 這種格式），
-# 這個流程就會自動打包外掛，把 .xpi 和 update.json 附加到那個 Release 上。
+# 發布新版本：推送標籤（v＋addon/manifest.json 的版本，例如 v1.9.5.2），
+# 這個流程就會自動打包外掛、建立 Release，並附上 .xpi 和 update.json。
 name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['v*']
  
 permissions:
   contents: write

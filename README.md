@@ -1,4 +1,8 @@
-# 雙語 PDF 翻譯（Zotero 外掛）
+# 雙語 PDF 翻譯（Zotero 外掛）— 自用修改版
+
+> 改自 [NightSky0425/zotero-bilingual-pdf](https://github.com/NightSky0425/zotero-bilingual-pdf) 1.9.5（作者 YING，MIT 授權）。
+> 主要差別：譯文存在本機、不重複花額度；ChatGPT 與 Claude 額度用完時互相接手。完整清單見 [LOCAL_CHANGES.md](LOCAL_CHANGES.md)。
+> 不要和原版同時安裝。這個版本的問題請不要回報給原作者。
 
 在 Zotero 裡對論文按右鍵 → **用 ChatGPT／Antigravity／Claude 翻譯（雙語對照）**，
 就會產生「左邊原文、右邊譯文」、版面不變的 PDF，並自動存成該項目的附件。

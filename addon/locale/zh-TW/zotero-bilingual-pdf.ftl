@@ -8,3 +8,7 @@ zbp-menu-claude =
     .label = 用 Claude 翻譯（雙語對照）
 zbp-menu-settings =
     .label = 雙語 PDF 翻譯設定…
+zbp-menu-redo-layout =
+    .label = 重做譯文 PDF（沿用已存的譯文）
+zbp-menu-redo-all =
+    .label = 全部重新翻譯（會再用一次額度）
